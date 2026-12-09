@@ -29,10 +29,13 @@ class CoiArrays(NamedTuple):
 
     wsum: numpy.ndarray
     coi: numpy.ndarray
-    dominant_owt: numpy.ndarray  # (..., 3) OWT names, most similar first; '' without a result
-    scores: numpy.ndarray | None  # (..., n_owt) Sowt, only with return_scores=True
+    scores: numpy.ndarray | None = None  # (..., n_owt) Sowt, only with return_scores=True
     coi_local: numpy.ndarray | None = None  # only with local_coi=True
     wsum_local: numpy.ndarray | None = None  # only with local_coi=True; same values as wsum
+    # Only with return_top3=True, highest first: (..., 3) names of the OWTs with the highest
+    # Sowt ('' without a result) and (..., 3) those Sowt (NaN without a result)
+    top_owt: numpy.ndarray | None = None
+    top_sowt: numpy.ndarray | None = None
 
 
 def compute_coi(
@@ -50,6 +53,7 @@ def compute_coi(
     valid_mask: Any = None,
     return_scores: bool = False,
     local_coi: bool = False,
+    return_top3: bool = False,
     tolerance: float = 1.5,
 ) -> Any:
     """Compute Wsum and COI from band reflectances arranged along wavelength.
@@ -76,17 +80,21 @@ def compute_coi(
     local_coi : bool
         Also return 'coi_local', the COI with the smallest and largest Wsum of ``spectra``
         (after ``valid_mask``) as the boundaries, and 'wsum_local'. As for ``COI``.
+    return_top3 : bool
+        Also return the names and membership scores of the three OWTs with the highest
+        scores. As for ``COI``.
     tolerance : float
         Each band uses the input wavelength closest to it, which must be within this many nm.
 
     Returns
     -------
     CoiArrays, xarray.Dataset or pandas.DataFrame
-        * NumPy input: ``CoiArrays(wsum, coi, dominant_owt, scores, coi_local, wsum_local)``.
+        * NumPy input: ``CoiArrays(wsum, coi, scores, coi_local, wsum_local, top_owt,
+          top_sowt)``, where the options that are off give None.
         * DataArray input: Dataset like that of ``COI.process_spectral_data`` ('wsum', 'coi',
-          'dominant_owt_1' to '_3', plus 'sowt_*' with ``return_scores`` and 'wsum_local',
-          'coi_local', 'wsum_local_min' and 'wsum_local_max' with ``local_coi``), lazy if
-          dask-backed.
+          plus 'sowt_*' with ``return_scores``, 'wsum_local', 'coi_local', 'wsum_local_min'
+          and 'wsum_local_max' with ``local_coi``, and 'top1_owt' to 'top3_owt' and
+          'top1_sowt' to 'top3_sowt' with ``return_top3``), lazy if dask-backed.
         * DataFrame input: the same names as columns, one row per observation.
     """
     if isinstance(spectra, xarray.Dataset):
@@ -107,7 +115,8 @@ def compute_coi(
         exp=exp,
         valid_mask=valid_mask,
         return_all=return_scores,
-        local_coi=local_coi)
+        local_coi=local_coi,
+        return_top3=return_top3)
 
     if is_dataarray:
         calculator.ds = select_bands(
@@ -137,14 +146,18 @@ def compute_coi(
     shape = values.shape[:-1]
     flat = values.reshape(int(numpy.prod(shape)), values.shape[-1])
     mask = None if valid_mask is None else numpy.broadcast_to(valid_mask, shape).reshape(-1).astype(bool)
-    wsum, coi, dominant, scores = _process(
-        lambda block: flat[block][:, columns], flat.shape[0], mask, model, return_scores)
+    pixels = _process(
+        lambda block: flat[block][:, columns], flat.shape[0], mask, model, return_scores, return_top3)
 
     result = CoiArrays(
-        wsum.reshape(shape),
-        coi.reshape(shape),
-        model.name_lookup[dominant].reshape((*shape, model.n_dominant)),
-        None if scores is None else scores.reshape((*shape, len(model.sowt_names))))
+        pixels.wsum.reshape(shape),
+        pixels.coi.reshape(shape),
+        None if pixels.scores is None else pixels.scores.reshape((*shape, len(model.sowt_names))))
+    if return_top3:
+        # (n_top, pixels) -> (..., n_top)
+        result = result._replace(
+            top_owt=model.name_lookup[pixels.top_columns.T].reshape((*shape, model.n_top)),
+            top_sowt=numpy.ascontiguousarray(pixels.top_scores.T).reshape((*shape, model.n_top)))
     if local_coi:
         own_range_coi, _, _ = coi_from_own_range(xarray.DataArray(result.wsum))
         result = result._replace(coi_local=own_range_coi.values, wsum_local=result.wsum.copy())
@@ -156,8 +169,9 @@ def compute_coi(
         columns_out |= {'wsum_local': result.wsum_local, 'coi_local': result.coi_local}
     if return_scores:
         columns_out |= dict(zip(model.sowt_names, result.scores.T, strict=True))
-    columns_out |= {f'dominant_owt_{rank + 1}': result.dominant_owt[:, rank]
-                    for rank in range(model.n_dominant)}
+    if return_top3:
+        columns_out |= {f'top{rank + 1}_owt': result.top_owt[:, rank] for rank in range(model.n_top)}
+        columns_out |= {f'top{rank + 1}_sowt': result.top_sowt[:, rank] for rank in range(model.n_top)}
     return pandas.DataFrame(columns_out, index=spectra.index)
 
 

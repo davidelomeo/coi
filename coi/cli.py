@@ -83,6 +83,10 @@ def parse_args(args: list[str] | None = None) -> argparse.Namespace:
                         help='Also write coi_local, the COI between the smallest and largest Wsum of '
                              'the input file, with wsum_local, wsum_local_min and wsum_local_max '
                              '(coi still uses --min-wsum and --max-wsum)')
+    parser.add_argument('--return-top3', action='store_true',
+                        help='Also write top1_owt, top2_owt and top3_owt, the OWTs with the highest '
+                             'membership scores (Sowt), and their scores top1_sowt, top2_sowt and '
+                             'top3_sowt')
 
     return parser.parse_args(args)
 
@@ -271,7 +275,8 @@ def _run(args: argparse.Namespace) -> None:
             max_wsum=args.max_wsum,
             exp=args.exp,
             return_all=args.return_all,
-            local_coi=args.local_coi)
+            local_coi=args.local_coi,
+            return_top3=args.return_top3)
 
         variable = args.variable or _wavelength_variable(ds, args.dim)
         if variable is not None:

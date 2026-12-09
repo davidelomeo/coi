@@ -30,7 +30,9 @@ CORE = files('coi') / 'core_files'
 REFERENCE = pd.read_csv(CORE / 'OWT_inland_mean_standardised_extended.csv', index_col='wl')
 WEIGHTS = json.loads((CORE / 'w_owt.json').read_text())
 OLCI = COI.SENSOR_BANDS['OLCI']
-DOMINANT = ['dominant_owt_1', 'dominant_owt_2', 'dominant_owt_3']
+TOP_OWT = ['top1_owt', 'top2_owt', 'top3_owt']
+TOP_SOWT = ['top1_sowt', 'top2_sowt', 'top3_sowt']
+TOP3 = [*TOP_OWT, *TOP_SOWT]
 MODIS_RENAME = {k: v for k, v in COI.MODIS_BAND_MAP.items() if k != v}
 
 
@@ -93,7 +95,7 @@ def test_matches_plain_implementation(ds, kwargs):
 
 def test_output_structure(ds):
     out = COI(ds, sensor='OLCI').process_spectral_data()
-    assert list(out.data_vars) == ['wsum', 'coi', *DOMINANT]
+    assert list(out.data_vars) == ['wsum', 'coi']
     assert all(out[v].dims == ('y', 'x') for v in out.data_vars)
     np.testing.assert_array_equal(out['y'], ds['y'])
     valid = out['coi'].values[~np.isnan(out['coi'].values)]
@@ -118,47 +120,78 @@ def test_return_all_contents(ds):
     sowt = [v for v in out.data_vars if v.startswith('sowt_')]
     assert len(sowt) == REFERENCE.shape[1]
     assert set(OLCI) <= set(out.data_vars)
-    assert list(out.data_vars)[-5:] == ['wsum', 'coi', *DOMINANT]
+    assert list(out.data_vars)[-2:] == ['wsum', 'coi']
+    both = COI(ds, sensor='OLCI', return_all=True, return_top3=True).process_spectral_data()
+    assert list(both.data_vars) == [*out.data_vars, *TOP3]
 
 
-def test_dominant_owts_are_the_highest_scores(ds):
-    out = COI(ds, sensor='OLCI').process_spectral_data()
+def test_top3_are_the_highest_scores(ds):
+    out = COI(ds, sensor='OLCI', return_top3=True).process_spectral_data()
+    assert list(out.data_vars) == ['wsum', 'coi', *TOP3]
     names = [c.split('OWT_')[1] for c in REFERENCE.columns]
     for y, x in [(1, 1), (5, 7), (11, 14)]:
         scores = slow_scores(spectrum_at(ds, OLCI, y, x), OLCI, REFERENCE)
-        expected = [names[i] for i in np.argsort(-scores)[:3]]
-        assert [str(out[v][y, x].values) for v in DOMINANT] == expected
+        highest = np.argsort(-scores)[:3]
+        assert [str(out[v][y, x].values) for v in TOP_OWT] == [names[i] for i in highest]
+        np.testing.assert_allclose([float(out[v][y, x]) for v in TOP_SOWT], scores[highest], rtol=1e-9)
 
 
-def test_dominant_owts_reference_and_missing(ds):
+def test_top3_scores_are_those_of_the_named_owts(ds):
+    out = COI(ds, sensor='OLCI', return_all=True, return_top3=True).process_spectral_data()
+    for owt, sowt in zip(TOP_OWT, TOP_SOWT, strict=True):
+        named = np.array([out[f'sowt_{name}'].values[i] if name else np.nan
+                          for i, name in np.ndenumerate(out[owt].values)]).reshape(out[owt].shape)
+        np.testing.assert_array_equal(out[sowt], named)
+    # Highest first, and between 0 and 1
+    first, second, third = (out[v].values[1:] for v in TOP_SOWT)
+    assert (first >= second).all() and (second >= third).all()
+    assert (third > 0).all() and (first <= 1).all()
+
+
+def test_top3_reference_and_missing(ds):
     for band in OLCI:
         ds[band][3, 3] = REFERENCE.loc[band, 'OWT_5'] * 0.02
-    out = COI(ds, sensor='OLCI').process_spectral_data()
-    assert str(out['dominant_owt_1'][3, 3].values) == '5'
-    for var in DOMINANT:
-        assert str(out[var][0, 0].values) == '' and str(out[var][0, 1].values) == ''
-        assert (out[var].values[1:, :] != '').all()
+    out = COI(ds, sensor='OLCI', return_top3=True).process_spectral_data()
+    assert str(out['top1_owt'][3, 3].values) == '5'
+    assert float(out['top1_sowt'][3, 3]) == pytest.approx(1.0)
+    for owt, sowt in zip(TOP_OWT, TOP_SOWT, strict=True):
+        assert str(out[owt][0, 0].values) == '' and str(out[owt][0, 1].values) == ''
+        assert np.isnan(out[sowt][0, 0]) and np.isnan(out[sowt][0, 1])
+        assert (out[owt].values[1:, :] != '').all() and np.isfinite(out[sowt].values[1:, :]).all()
+
+
+def test_top3_of_a_spectrum_without_scores(ds):
+    # A spectrum of zeros has no shape to compare, so it has no scores and no result
+    for band in OLCI:
+        ds[band][2, 2] = 0.0
+    out = COI(ds, sensor='OLCI', return_top3=True).process_spectral_data()
+    assert np.isnan(out['coi'][2, 2])
+    assert [str(out[v][2, 2].values) for v in TOP_OWT] == ['', '', '']
+    assert np.isnan([float(out[v][2, 2]) for v in TOP_SOWT]).all()
 
 
 def test_fewer_owts_than_three(ds):
     reference = REFERENCE[['OWT_5', 'OWT_13']]
     weights = {'sowt_5': 100, 'sowt_13': 0}
-    out = COI(ds, sensor='OLCI', w_owt=weights, reference_owt=reference).process_spectral_data()
-    assert list(out.data_vars) == ['wsum', 'coi', 'dominant_owt_1', 'dominant_owt_2']
+    out = COI(ds, sensor='OLCI', w_owt=weights, reference_owt=reference,
+              return_top3=True).process_spectral_data()
+    assert list(out.data_vars) == ['wsum', 'coi', 'top1_owt', 'top2_owt', 'top1_sowt', 'top2_sowt']
 
 
 def test_outputs_do_not_inherit_input_attributes(ds):
     ds['Rw412'].attrs['units'] = 'sr-1'
-    out = COI(ds, sensor='OLCI', return_all=True).process_spectral_data()
+    out = COI(ds, sensor='OLCI', return_all=True, return_top3=True).process_spectral_data()
     assert out['Rw412'].attrs == {'units': 'sr-1'}
-    for var in ['wsum', 'coi', 'sowt_5', *DOMINANT]:
+    for var in ['wsum', 'coi', 'sowt_5', *TOP3]:
         assert 'units' not in out[var].attrs
+        assert set(out[var].attrs) <= {'long_name'}
 
 
 def test_blocks_give_same_result(ds, monkeypatch):
-    expected = COI(ds, sensor='OLCI', return_all=True).process_spectral_data()
+    options = {'sensor': 'OLCI', 'return_all': True, 'return_top3': True}
+    expected = COI(ds, **options).process_spectral_data()
     monkeypatch.setattr(coi_module, '_BLOCK_SIZE', 7)
-    out = COI(ds, sensor='OLCI', return_all=True).process_spectral_data()
+    out = COI(ds, **options).process_spectral_data()
     xr.testing.assert_allclose(out, expected)
 
 
@@ -247,9 +280,11 @@ def test_public_helpers_match_class(ds):
 
 def test_dask_is_lazy_and_matches(ds):
     pytest.importorskip('dask')
-    lazy = COI(ds.chunk({'y': 5, 'x': 6}), sensor='OLCI', return_all=True).process_spectral_data()
+    options = {'sensor': 'OLCI', 'return_all': True, 'return_top3': True}
+    lazy = COI(ds.chunk({'y': 5, 'x': 6}), **options).process_spectral_data()
     assert lazy['coi'].chunks is not None
-    expected = COI(ds, sensor='OLCI', return_all=True).process_spectral_data()
+    assert lazy['top1_owt'].chunks is not None and lazy['top1_sowt'].chunks is not None
+    expected = COI(ds, **options).process_spectral_data()
     xr.testing.assert_allclose(lazy.compute(), expected)
 
 
@@ -260,15 +295,24 @@ def test_version():
 def test_cli(ds, tmp_path):
     src = tmp_path / 'in.nc'
     ds.to_netcdf(src)
-    expected = COI(ds, sensor='OLCI', exp=2.0, min_wsum=200.0, max_wsum=300.0).process_spectral_data()
+    expected = COI(ds, sensor='OLCI', exp=2.0, min_wsum=200.0, max_wsum=300.0,
+                   return_top3=True).process_spectral_data()
 
     main(['-i', str(src), '-o', str(tmp_path / 'a.nc'), '-s', 'olci',
           '--exp', '2', '--min-wsum', '200', '--max-wsum', '300'])
     with xr.open_dataset(tmp_path / 'a.nc') as out:
-        assert list(out.data_vars) == ['wsum', 'coi', *DOMINANT]
+        assert list(out.data_vars) == ['wsum', 'coi']
         np.testing.assert_allclose(out['coi'], expected['coi'])
-        for var in DOMINANT:
+
+    main(['-i', str(src), '-o', str(tmp_path / 't.nc'), '-s', 'olci',
+          '--exp', '2', '--min-wsum', '200', '--max-wsum', '300', '--return-top3'])
+    with xr.open_dataset(tmp_path / 't.nc') as out:
+        assert list(out.data_vars) == ['wsum', 'coi', *TOP3]
+        for var in TOP_OWT:
             np.testing.assert_array_equal(out[var].values.astype(str), expected[var].values)
+            assert out[var].attrs['long_name'] == expected[var].attrs['long_name']
+        for var in TOP_SOWT:
+            np.testing.assert_array_equal(out[var], expected[var])
 
     main(['-i', str(src), '-o', str(tmp_path / 'b.nc'), '-s', 'OLCI', '--return-all'])
     with xr.open_dataset(tmp_path / 'b.nc') as out:
@@ -315,26 +359,34 @@ def spectral_dataarray(scene, dim='wavelength'):
 def assert_matches_class(result, expected):
     np.testing.assert_allclose(result.wsum, expected['wsum'])
     np.testing.assert_allclose(result.coi, expected['coi'])
-    for rank, name in enumerate(DOMINANT):
-        np.testing.assert_array_equal(result.dominant_owt[..., rank], expected[name].values)
+    assert (result.top_owt is None) == ('top1_owt' not in expected)
+    if result.top_owt is not None:
+        for rank, (owt, sowt) in enumerate(zip(TOP_OWT, TOP_SOWT, strict=True)):
+            np.testing.assert_array_equal(result.top_owt[..., rank], expected[owt].values)
+            np.testing.assert_allclose(result.top_sowt[..., rank], expected[sowt].values, rtol=1e-12)
 
 
 @pytest.mark.parametrize('kwargs', [{}, {'exp': 2.0, 'min_wsum': 200.0, 'max_wsum': 300.0}])
 def test_numpy_input_matches_class(ds, kwargs):
     result = compute_coi(cube_of(ds), OLCI_WL, sensor='OLCI', **kwargs)
-    assert isinstance(result, CoiArrays) and result.scores is None
-    assert result.wsum.shape == result.coi.shape == (12, 15)
-    assert result.dominant_owt.shape == (12, 15, 3)
+    assert isinstance(result, CoiArrays) and result.wsum.shape == result.coi.shape == (12, 15)
+    assert result.scores is result.top_owt is result.top_sowt is None
     assert_matches_class(result, COI(ds, sensor='OLCI', **kwargs).process_spectral_data())
+
+    result = compute_coi(cube_of(ds), OLCI_WL, sensor='OLCI', return_top3=True, **kwargs)
+    assert result.top_owt.shape == result.top_sowt.shape == (12, 15, 3)
+    assert result.top_sowt.flags.c_contiguous
+    expected = COI(ds, sensor='OLCI', return_top3=True, **kwargs).process_spectral_data()
+    assert_matches_class(result, expected)
 
 
 def test_numpy_single_spectrum_and_empty_input(ds):
-    wsum, coi_value, dominant, *_ = compute_coi(cube_of(ds)[5, 7], OLCI_WL, sensor='olci')
+    result = compute_coi(cube_of(ds)[5, 7], OLCI_WL, sensor='olci', return_top3=True)
     expected, _ = slow_reference(spectrum_at(ds, OLCI, 5, 7), OLCI, REFERENCE, WEIGHTS)
-    assert wsum.shape == coi_value.shape == () and dominant.shape == (3,)
-    assert float(wsum) == pytest.approx(expected, rel=1e-6)
-    empty = compute_coi(np.empty((0, len(OLCI))), OLCI_WL, sensor='OLCI')
-    assert empty.coi.shape == (0,) and empty.dominant_owt.shape == (0, 3)
+    assert result.wsum.shape == result.coi.shape == () and result.top_owt.shape == (3,)
+    assert float(result.wsum) == pytest.approx(expected, rel=1e-6)
+    empty = compute_coi(np.empty((0, len(OLCI))), OLCI_WL, sensor='OLCI', return_top3=True)
+    assert empty.coi.shape == (0,) and empty.top_owt.shape == empty.top_sowt.shape == (0, 3)
 
 
 def test_numpy_bands_are_found_by_wavelength(ds):
@@ -343,26 +395,28 @@ def test_numpy_bands_are_found_by_wavelength(ds):
     cube = cube_of(ds)
     padded = np.concatenate([cube[..., :1] * 3, cube, cube[..., -1:] * 3], axis=-1)
     order = np.random.default_rng(1).permutation(wavelengths.size)
-    result = compute_coi(padded[..., order], wavelengths[order], sensor='OLCI')
-    assert_matches_class(result, COI(ds, sensor='OLCI').process_spectral_data())
+    result = compute_coi(padded[..., order], wavelengths[order], sensor='OLCI', return_top3=True)
+    assert_matches_class(result, COI(ds, sensor='OLCI', return_top3=True).process_spectral_data())
 
 
 def test_numpy_custom_bands_and_modis(ds):
     bands = ['Rw443', 'Rw490', 'Rw560', 'Rw665', 'Rw681']
-    result = compute_coi(cube_of(ds), OLCI_WL, bands=bands)
-    assert_matches_class(result, COI(ds, bands=bands).process_spectral_data())
+    result = compute_coi(cube_of(ds), OLCI_WL, bands=bands, return_top3=True)
+    assert_matches_class(result, COI(ds, bands=bands, return_top3=True).process_spectral_data())
     modis_ds = ds.rename(MODIS_RENAME)
     modis = COI.SENSOR_BANDS['MODIS']
-    result = compute_coi(cube_of(modis_ds, modis), [float(b[2:]) for b in modis], sensor='MODIS')
-    assert_matches_class(result, COI(modis_ds, sensor='MODIS').process_spectral_data())
+    result = compute_coi(cube_of(modis_ds, modis), [float(b[2:]) for b in modis], sensor='MODIS',
+                         return_top3=True)
+    assert_matches_class(result, COI(modis_ds, sensor='MODIS', return_top3=True).process_spectral_data())
 
 
 def test_numpy_scores_mask_and_blocks(ds, monkeypatch):
     mask = np.arange(15) != 4  # broadcast over y
-    expected = COI(ds, sensor='OLCI', return_all=True,
+    expected = COI(ds, sensor='OLCI', return_all=True, return_top3=True,
                    valid_mask=xr.DataArray(mask, dims='x')).process_spectral_data()
     monkeypatch.setattr(coi_module, '_BLOCK_SIZE', 7)
-    result = compute_coi(cube_of(ds), OLCI_WL, sensor='OLCI', valid_mask=mask, return_scores=True)
+    result = compute_coi(cube_of(ds), OLCI_WL, sensor='OLCI', valid_mask=mask, return_scores=True,
+                         return_top3=True)
     assert result.scores.shape == (12, 15, REFERENCE.shape[1])
     assert_matches_class(result, expected)
     np.testing.assert_allclose(result.scores[..., 0], expected['sowt_1.2'])
@@ -372,8 +426,9 @@ def test_numpy_scores_mask_and_blocks(ds, monkeypatch):
 def test_numpy_masked_values_are_missing(ds):
     cube = np.ma.masked_array(cube_of(ds))
     cube[5, 5, 3] = np.ma.masked
-    result = compute_coi(cube, OLCI_WL, sensor='OLCI')
-    assert np.isnan(result.coi[5, 5]) and (result.dominant_owt[5, 5] == '').all()
+    result = compute_coi(cube, OLCI_WL, sensor='OLCI', return_top3=True)
+    assert np.isnan(result.coi[5, 5]) and (result.top_owt[5, 5] == '').all()
+    assert np.isnan(result.top_sowt[5, 5]).all()
     assert np.isfinite(result.coi[5, 6])
 
 
@@ -399,6 +454,8 @@ def test_dataarray_input(ds):
 def test_dataarray_scores(ds):
     result = compute_coi(spectral_dataarray(ds), sensor='OLCI', return_scores=True)
     assert 'sowt_5' in result and not set(OLCI) & set(result.data_vars)
+    top3 = compute_coi(spectral_dataarray(ds), sensor='OLCI', return_top3=True)
+    xr.testing.assert_identical(top3, COI(ds, sensor='OLCI', return_top3=True).process_spectral_data())
 
 
 def test_dataarray_with_dask_is_lazy(ds):
@@ -413,14 +470,15 @@ def test_dataarray_with_dask_is_lazy(ds):
 def test_dataframe_input(ds, columns):
     cube = cube_of(ds)[1:3].reshape(-1, len(OLCI))
     frame = pd.DataFrame(cube, columns=columns, index=[f'obs{i}' for i in range(len(cube))])
-    out = compute_coi(frame, sensor='OLCI')
-    assert list(out.columns) == ['wsum', 'coi', *DOMINANT]
+    assert list(compute_coi(frame, sensor='OLCI').columns) == ['wsum', 'coi']
+    out = compute_coi(frame, sensor='OLCI', return_top3=True)
+    assert list(out.columns) == ['wsum', 'coi', *TOP3]
     pd.testing.assert_index_equal(out.index, frame.index)
-    expected = COI(ds, sensor='OLCI').process_spectral_data().isel(y=slice(1, 3))
-    np.testing.assert_allclose(out['coi'], expected['coi'].values.ravel())
-    np.testing.assert_array_equal(out['dominant_owt_1'], expected['dominant_owt_1'].values.ravel())
-    scored = compute_coi(frame, sensor='OLCI', return_scores=True)
-    assert scored.shape[1] == 5 + REFERENCE.shape[1] and 'sowt_5' in scored
+    expected = COI(ds, sensor='OLCI', return_top3=True).process_spectral_data().isel(y=slice(1, 3))
+    for name in ['coi', *TOP3]:
+        np.testing.assert_array_equal(out[name], expected[name].values.ravel())
+    scored = compute_coi(frame, sensor='OLCI', return_scores=True, return_top3=True)
+    assert list(scored.columns) == ['wsum', 'coi', *(f'sowt_{c[4:]}' for c in REFERENCE.columns), *TOP3]
 
 
 def test_compute_coi_errors(ds):
@@ -465,8 +523,8 @@ def test_load_reference_owt(ds):
     given = COI(ds, sensor='OLCI', reference_owt=load_reference_owt()).process_spectral_data()
     xr.testing.assert_identical(given, expected)
     subset = load_reference_owt()[['OWT_2', 'OWT_3']]
-    result = COI(ds, sensor='OLCI', reference_owt=subset).process_spectral_data()
-    assert set(np.unique(result['dominant_owt_1'])) <= {'2', '3', ''}
+    result = COI(ds, sensor='OLCI', reference_owt=subset, return_top3=True).process_spectral_data()
+    assert set(np.unique(result['top1_owt'])) <= {'2', '3', ''}
 
 
 def own_range(wsum):
@@ -476,9 +534,11 @@ def own_range(wsum):
 def test_local_coi_dataset(ds):
     plain = COI(ds, sensor='OLCI').process_spectral_data()
     out = COI(ds, sensor='OLCI', local_coi=True).process_spectral_data()
-    assert list(plain.data_vars) == ['wsum', 'coi', *DOMINANT]
+    assert list(plain.data_vars) == ['wsum', 'coi']
     added = ['wsum_local', 'coi_local', 'wsum_local_min', 'wsum_local_max']
-    assert list(out.data_vars) == ['wsum', 'coi', *added, *DOMINANT]
+    assert list(out.data_vars) == ['wsum', 'coi', *added]
+    everything = COI(ds, sensor='OLCI', local_coi=True, return_top3=True).process_spectral_data()
+    assert list(everything.data_vars) == ['wsum', 'coi', *added, *TOP3]
     xr.testing.assert_identical(out[list(plain.data_vars)], plain)  # the global COI is unchanged
     np.testing.assert_array_equal(out['wsum_local'], plain['wsum'])
     assert not np.shares_memory(out['wsum_local'].values, out['wsum'].values)
@@ -539,7 +599,7 @@ def test_local_coi_array_and_table_inputs(ds):
 
     frame = pd.DataFrame(cube_of(ds).reshape(-1, len(OLCI)), columns=OLCI_WL)
     table = compute_coi(frame, sensor='OLCI', local_coi=True)
-    assert list(table.columns) == ['wsum', 'coi', 'wsum_local', 'coi_local', *DOMINANT]
+    assert list(table.columns) == ['wsum', 'coi', 'wsum_local', 'coi_local']
     np.testing.assert_array_equal(table['wsum_local'], table['wsum'])
     np.testing.assert_allclose(table['coi_local'], expected['coi_local'].values.ravel())
 
@@ -572,7 +632,7 @@ def test_cli_wavelength_variable(ds, spectral_file, tmp_path, extra):
           '--keep', 'quality', 'station', 'y', *extra])
     with xr.open_dataset(out) as result:
         expected = COI(ds, sensor='OLCI').process_spectral_data()
-        assert list(result.data_vars) == ['wsum', 'coi', *DOMINANT, 'quality', 'station']
+        assert list(result.data_vars) == ['wsum', 'coi', 'quality', 'station']
         np.testing.assert_allclose(result['coi'], expected['coi'])
         assert result['quality'].dtype == np.int8
         assert str(result['station'].values[3]) == 'station 3'

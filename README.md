@@ -11,7 +11,7 @@ You can use `coi` from the command line on netCDF files, or from Python on xarra
 > [!IMPORTANT]
 > The COI was developed with OLCI (Sentinel-3A/B) reflectance from the ESA Lake_cci v3 lake colour product, which is atmospherically corrected with **Polymer v4.17b**. The OWT library, the weights and the default Wsum range all come from that data. Reflectance from another atmospheric correction (or another sensor) may bias the COI, so use it with care.
 
-**Contents:** [Method](#method) · [Results from the paper](#results-from-the-paper) · [Installation](#installation) · [Input data](#input-data) · [Output](#output) · [Command line](#command-line) · [Python](#python) · [Custom weights and reference files](#custom-weights-and-reference-files) · [Upgrading from 0.3](#upgrading-from-03) · [Tests](#tests) · [Citation](#citation)
+**Contents:** [Method](#method) · [Results from the paper](#results-from-the-paper) · [Installation](#installation) · [Input data](#input-data) · [Output](#output) · [Command line](#command-line) · [Python](#python) · [Custom weights and reference files](#custom-weights-and-reference-files) · [Upgrading](#upgrading) · [Tests](#tests) · [Citation](#citation)
 
 ---
 
@@ -163,11 +163,14 @@ From the command line, `COI` and a DataArray, the output is an `xarray.Dataset` 
 | `wsum_local` | Wsum that `coi_local` is computed from, the same values as `wsum` (only with `local_coi` / `--local-coi`) |
 | `coi_local` | COI between the smallest and largest Wsum of the data, see [Local COI](#local-coi) (only with `local_coi` / `--local-coi`) |
 | `wsum_local_min`, `wsum_local_max` | The two boundaries of `coi_local`, one value each (only with `local_coi` / `--local-coi`) |
-| `dominant_owt_1`, `dominant_owt_2`, `dominant_owt_3` | Names of the three OWTs with the highest membership scores (Sowt), from highest to lowest, for example `6.2` |
+| `top1_owt`, `top2_owt`, `top3_owt` | Names of the three OWTs with the highest membership scores (Sowt), from highest to lowest, for example `6.2` (only with `return_top3` / `--return-top3`) |
+| `top1_sowt`, `top2_sowt`, `top3_sowt` | Membership scores of `top1_owt`, `top2_owt` and `top3_owt`, between 0 and 1 (only with `return_top3` / `--return-top3`) |
 | `sowt_<OWT>` | Membership score of each OWT, between 0 and 1 (only with `return_all` / `--return-all` / `return_scores`) |
 | `Rw*` | The input bands (only with `return_all` / `--return-all`) |
 
-Pixels without a result (see [Input data](#input-data)) are NaN in the numeric variables and empty text (`''`) in the `dominant_owt_*` variables. In netCDF files, the OWT names are stored as compact character arrays, and xarray reads them back as text.
+Pixels without a result (see [Input data](#input-data)) are NaN in the numeric variables and empty text (`''`) in the `top*_owt` variables. In netCDF files, the OWT names are stored as compact character arrays, and xarray reads them back as text.
+
+`return_top3` and `return_all` are independent: give both to get the three most similar OWTs and every score.
 
 ---
 
@@ -204,6 +207,7 @@ coi -i olci.nc -o coi.nc -s OLCI --valid-where rrs_QC=1 --keep rrs_QC latitude l
 | `--exp` | Exponent of the fractionality term | 1.0 |
 | `--return-all` | Also write the input bands and every `sowt_*` score | off |
 | `--local-coi` | Also write [`coi_local`](#local-coi), with the boundaries taken from the input file, plus `wsum_local`, `wsum_local_min` and `wsum_local_max` | off |
+| `--return-top3` | Also write the three OWTs with the highest membership scores, `top1_owt` to `top3_owt`, and their scores, `top1_sowt` to `top3_sowt` | off |
 | `--version` | Print the version and exit | |
 
 More examples:
@@ -220,6 +224,9 @@ coi -i input.nc -o output.nc -s OLCI --weights-file weights.json --owt-file refe
 
 # Also keep the input bands and the OWT scores
 coi -i input.nc -o output.nc -s MERIS --return-all
+
+# Also write the three most similar OWTs and their scores
+coi -i input.nc -o output.nc -s OLCI --return-top3
 
 # Add the local COI, with the boundaries taken from the good-quality pixels of this file
 coi -i input.nc -o output.nc -s OLCI --local-coi --valid-where rrs_QC=1
@@ -253,7 +260,7 @@ result = COI(
 result.to_netcdf("output.nc")
 ```
 
-`result` is an `xarray.Dataset` with `wsum`, `coi` and `dominant_owt_1` to `dominant_owt_3` (see [Output](#output)). For a table with one row per pixel, use `result.to_dataframe()`.
+`result` is an `xarray.Dataset` with `wsum` and `coi` (see [Output](#output)). For a table with one row per pixel, use `result.to_dataframe()`.
 
 ### Options
 
@@ -277,10 +284,13 @@ result = COI(
     valid_mask=ds["Rw443"] > 0,  # optional boolean DataArray; False -> NaN
     return_all=True,           # also return the input Rw* bands and every sowt_* score
     local_coi=True,            # also return coi_local (boundaries from this data) and wsum_local
+    return_top3=True,          # also return top1_owt to top3_owt and top1_sowt to top3_sowt
 ).process_spectral_data()
 ```
 
 With `return_all=True`, the result also contains every `Rw*` variable of the input and one `sowt_<OWT>` variable per reference OWT (for example `sowt_1.2`). Each `sowt_*` score is between 0 and 1, and 1 means the spectrum has exactly the shape of that OWT.
+
+With `return_top3=True`, the result also contains the names of the three OWTs with the highest scores, `top1_owt`, `top2_owt` and `top3_owt`, and those scores, `top1_sowt`, `top2_sowt` and `top3_sowt`. With fewer than three OWTs in the reference library, there is one of each per OWT.
 
 `min_wsum` and `max_wsum` set the Wsum values that map to COI = 0 and COI = 1. They are fixed boundaries, not taken from your data (see [Method](#method)). With `local_coi=True` you also get the [local COI](#local-coi), which these two options do not affect.
 
@@ -306,7 +316,7 @@ result = compute_coi(
 )
 ```
 
-`compute_coi` takes the same `sensor`, `bands`, `w_owt`, `reference_owt`, `min_wsum`, `max_wsum`, `exp`, `valid_mask` and `local_coi` options as `COI`, plus:
+`compute_coi` takes the same `sensor`, `bands`, `w_owt`, `reference_owt`, `min_wsum`, `max_wsum`, `exp`, `valid_mask`, `local_coi` and `return_top3` options as `COI`, plus:
 
 | Option | Description | Default |
 |---|---|---|
@@ -330,13 +340,16 @@ result = compute_coi(
 
 result.coi            # (...)
 result.wsum           # (...)
-result.dominant_owt   # (..., 3) OWT names, '' where there is no result
 result.scores         # (..., n_owt) with return_scores=True, otherwise None
 result.coi_local      # (...) with local_coi=True, otherwise None
 result.wsum_local     # (...) with local_coi=True, otherwise None
+result.top_owt        # (..., 3) with return_top3=True, otherwise None: OWT names, '' where there is no result
+result.top_sowt       # (..., 3) with return_top3=True, otherwise None: their scores, NaN where there is no result
 ```
 
-A DataFrame with one row per observation and one column per wavelength returns a DataFrame with the same index, and the columns `wsum`, `coi` and `dominant_owt_1` to `dominant_owt_3` (plus `wsum_local` and `coi_local` with `local_coi=True`):
+`result.top_owt[..., 0]` is `top1_owt`, `result.top_owt[..., 1]` is `top2_owt`, and so on.
+
+A DataFrame with one row per observation and one column per wavelength returns a DataFrame with the same index, and the columns `wsum` and `coi`, plus `wsum_local` and `coi_local` with `local_coi=True`, one `sowt_*` column per OWT with `return_scores=True`, and `top1_owt` to `top3_owt` and `top1_sowt` to `top3_sowt` with `return_top3=True`:
 
 ```python
 table = compute_coi(
@@ -374,7 +387,7 @@ reference = load_reference_owt()  # pandas.DataFrame, 12 OLCI bands x 25 OWTs
 reference["OWT_6.2"]              # spectrum of one water type
 ```
 
-The index (`wl`) holds the band names, `Rw412` to `Rw779`, and each `OWT_<name>` column is the standardised mean spectrum of one water type. The `<name>` is what `dominant_owt_*` and `sowt_<name>` refer to. To use the wavelengths as numbers, for example to plot the spectra:
+The index (`wl`) holds the band names, `Rw412` to `Rw779`, and each `OWT_<name>` column is the standardised mean spectrum of one water type. The `<name>` is what `top*_owt` and `sowt_<name>` refer to. To use the wavelengths as numbers, for example to plot the spectra:
 
 ```python
 wavelengths = reference.index.str.removeprefix("Rw").astype(int)
@@ -431,7 +444,15 @@ The packaged files are in [`coi/core_files/`](coi/core_files): `OWT_inland_mean_
 
 ---
 
-## Upgrading from 0.3
+## Upgrading
+
+### From 0.4
+
+- The names of the most similar OWTs are only returned on request. `return_top3=True` (`--return-top3`) gives `top1_owt` to `top3_owt`, which replace `dominant_owt_1` to `dominant_owt_3`, and their scores, `top1_sowt` to `top3_sowt`. Without it, the output is `wsum` and `coi`, plus what other options add.
+- `CoiArrays.dominant_owt` is now `top_owt`, with the scores in `top_sowt`. Both are None without `return_top3=True`. The fields are now `wsum`, `coi`, `scores`, `coi_local`, `wsum_local`, `top_owt` and `top_sowt`.
+- `wsum`, `coi` and the other outputs are unchanged.
+
+### From 0.3
 
 - Python 3.11+ and NumPy 2 are required.
 - `COI` and the command line give the same results as before, now always computed in double precision (also for `float32` input).

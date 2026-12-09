@@ -19,8 +19,11 @@ _CORE_FILES = files('coi') / 'core_files'
 # Pixels are processed in blocks of this many, so memory use does not grow with the scene size
 _BLOCK_SIZE = 262_144
 
-# Number of most similar OWTs reported for each pixel (dominant_owt_1, dominant_owt_2, ...)
-N_DOMINANT = 3
+# Number of most similar OWTs reported for each pixel with return_top3 (top1_owt, top1_sowt, ...)
+N_TOP = 3
+
+# How each of those ranks is described in the attributes of the output
+_RANKS = ('highest', '2nd highest', '3rd highest')
 
 
 def load_reference_owt() -> pandas.DataFrame:
@@ -50,8 +53,8 @@ class _Model(NamedTuple):
     exp: float
 
     @property
-    def n_dominant(self) -> int:
-        return min(N_DOMINANT, len(self.sowt_names))
+    def n_top(self) -> int:
+        return min(N_TOP, len(self.sowt_names))
 
     @property
     def name_lookup(self) -> numpy.ndarray:
@@ -95,9 +98,12 @@ class COI:
         Wsum it was computed from, 'wsum_local' (the same values as 'wsum'), and the two
         boundaries, 'wsum_local_min' and 'wsum_local_max'. Pixels that are masked or have
         no result do not count. 'coi' is unaffected.
+    return_top3 : bool
+        If True, also return the names of the three OWTs with the highest membership scores
+        ('top1_owt', 'top2_owt', 'top3_owt') and those scores ('top1_sowt', 'top2_sowt',
+        'top3_sowt'). Independent of ``return_all``.
 
-    The output always contains 'wsum', 'coi' and the names of the three OWTs with the
-    highest membership scores ('dominant_owt_1' to 'dominant_owt_3').
+    The output always contains 'wsum' and 'coi'.
     """
 
     SENSOR_BANDS: ClassVar[dict[str, list[str]]] = {
@@ -138,7 +144,8 @@ class COI:
         exp: float = 1.0,
         valid_mask: xarray.DataArray | None = None,
         return_all: bool = False,
-        local_coi: bool = False) -> None:
+        local_coi: bool = False,
+        return_top3: bool = False) -> None:
 
         self.ds = ds
         self.sensor = sensor.upper() if sensor is not None else None
@@ -149,6 +156,7 @@ class COI:
         self.valid_mask = valid_mask
         self.return_all = return_all
         self.local_coi = local_coi
+        self.return_top3 = return_top3
 
         self.bands = self._get_sensor_bands()
         self.w_owt = self._load_w_owt() if w_owt is None else w_owt
@@ -217,28 +225,32 @@ class COI:
         Returns
         -------
         xarray.Dataset
-            'wsum', 'coi' and 'dominant_owt_1' to 'dominant_owt_3' (names of the OWTs with
-            the highest Sowt, '' where there is no result). With ``return_all=True`` also
-            the input 'Rw*' bands and the 'sowt_*' scores. With ``local_coi=True`` also
-            'wsum_local', 'coi_local', 'wsum_local_min' and 'wsum_local_max'.
+            'wsum' and 'coi'. With ``return_all=True`` also the input 'Rw*' bands and the
+            'sowt_*' scores. With ``local_coi=True`` also 'wsum_local', 'coi_local',
+            'wsum_local_min' and 'wsum_local_max'. With ``return_top3=True`` also
+            'top1_owt' to 'top3_owt' (names of the OWTs with the highest Sowt, '' where
+            there is no result) and 'top1_sowt' to 'top3_sowt' (their Sowt, NaN where there
+            is no result).
         """
         model = self._model()
-        sowt_names, n_dominant = model.sowt_names, model.n_dominant
+        sowt_names = model.sowt_names
+        n_top = model.n_top if self.return_top3 else 0
 
         inputs = [self.ds[name] for name in self._band_variables()]
         if self.valid_mask is not None:
             inputs.append(self.valid_mask)
 
-        # Outputs: wsum, coi, one array per dominant OWT rank and, with return_all, all scores
-        output_core_dims = [[]] * (2 + n_dominant) + ([['owt']] if self.return_all else [])
-        output_dtypes = [float, float] + [model.name_lookup.dtype] * n_dominant
+        # Outputs: wsum and coi; with return_top3 one array per rank for the names of the top
+        # OWTs, then one per rank for their scores; with return_all every score
+        output_core_dims = [[]] * (2 + 2 * n_top) + ([['owt']] if self.return_all else [])
+        output_dtypes = [float, float] + [model.name_lookup.dtype] * n_top + [float] * n_top
         if self.return_all:
             output_dtypes.append(float)
         logger.info('Computing spectral angle, Wsum and COI')
         outputs = xarray.apply_ufunc(
             _coi_kernel, *inputs,
             kwargs={'has_mask': self.valid_mask is not None, 'model': model,
-                    'return_scores': self.return_all},
+                    'return_scores': self.return_all, 'return_top': self.return_top3},
             input_core_dims=[[] for _ in inputs],
             output_core_dims=output_core_dims,
             dask='parallelized',
@@ -271,33 +283,46 @@ class COI:
             high.attrs = {'long_name': 'Largest Wsum in this data (coi_local = 1)'}
             variables |= {'wsum_local': wsum_local, 'coi_local': coi_local,
                           'wsum_local_min': low, 'wsum_local_max': high}
-        for rank in range(n_dominant):
-            dominant = outputs[2 + rank]
-            dominant.attrs['long_name'] = f'OWT with the {_ORDINALS[rank]} highest membership score (Sowt)'
-            dominant.encoding = {'dtype': 'S1'}  # compact fixed-width characters in netCDF files
-            variables[f'dominant_owt_{rank + 1}'] = dominant
+        for rank in range(n_top):
+            name = outputs[2 + rank]
+            name.attrs['long_name'] = (f'Optical water type (OWT) with the {_RANKS[rank]} '
+                                       'membership score (Sowt)')
+            name.encoding = {'dtype': 'S1'}  # compact fixed-width characters in netCDF files
+            variables[f'top{rank + 1}_owt'] = name
+        for rank in range(n_top):
+            score = outputs[2 + n_top + rank]
+            score.attrs['long_name'] = f'Membership score (Sowt) of top{rank + 1}_owt'
+            variables[f'top{rank + 1}_sowt'] = score
 
         return xarray.Dataset(variables, coords=self.ds.coords)
 
 
-_ORDINALS = ['1st', '2nd', '3rd'] + [f'{n}th' for n in range(4, 21)]
+class _Pixels(NamedTuple):
+    """What ``_process`` computes for n pixels; NaN (or -1, '') where there is no result."""
+
+    wsum: numpy.ndarray  # (n,)
+    coi: numpy.ndarray  # (n,)
+    top_columns: numpy.ndarray | None  # (n_top, n) columns of the highest scores, or None
+    top_scores: numpy.ndarray | None  # (n_top, n) those scores, or None
+    scores: numpy.ndarray | None  # (n, n_owt) every score, or None
 
 
 def _process(read_block, n_pixels: int, mask: numpy.ndarray | None, model: _Model,
-             return_scores: bool):
-    """Wsum, COI, dominant OWTs and optionally all scores for ``n_pixels`` spectra.
+             return_scores: bool, return_top: bool = False) -> _Pixels:
+    """Wsum, COI and optionally the top OWTs and all scores for ``n_pixels`` spectra.
 
     ``read_block(slice)`` returns those spectra as (n, n_bands), in the order of the bands.
     Only pixels with finite values in every band (and inside the mask) are computed; the
     rest are NaN. Pixels are processed in blocks to keep memory use bounded.
-
-    Returns wsum and coi (n_pixels,), the columns of the dominant OWTs (n_pixels, n_dominant),
-    -1 where there is no result, and the scores (n_pixels, n_owt) or None.
     """
     wsum = numpy.full(n_pixels, numpy.nan)
     coi = numpy.full(n_pixels, numpy.nan)
-    dominant = numpy.full((n_pixels, model.n_dominant), -1, dtype=numpy.int16)
-    scores = numpy.full((n_pixels, len(model.sowt_names)), numpy.nan) if return_scores else None
+    top_columns = top_scores = scores = None
+    if return_top:
+        top_columns = numpy.full((model.n_top, n_pixels), -1, dtype=numpy.int16)
+        top_scores = numpy.full((model.n_top, n_pixels), numpy.nan)
+    if return_scores:
+        scores = numpy.full((n_pixels, len(model.sowt_names)), numpy.nan)
 
     for start in range(0, n_pixels, _BLOCK_SIZE):
         block = slice(start, min(start + _BLOCK_SIZE, n_pixels))
@@ -313,14 +338,15 @@ def _process(read_block, n_pixels: int, mask: numpy.ndarray | None, model: _Mode
             spectra[valid], model.sort_idx, model.sorted_wavelengths, model.ref_standardised)
         wsum[index], coi[index] = wsum_and_coi(
             block_scores, model.weights, model.min_wsum, model.max_wsum, model.exp)
-        dominant[index] = _top_columns(block_scores, model.n_dominant).T
+        if return_top:
+            top_columns[:, index], top_scores[:, index] = _top(block_scores, model.n_top)
         if return_scores:
             scores[index] = block_scores
 
-    return wsum, coi, dominant, scores
+    return _Pixels(wsum, coi, top_columns, top_scores, scores)
 
 
-def _coi_kernel(*arrays, has_mask: bool, model: _Model, return_scores: bool):
+def _coi_kernel(*arrays, has_mask: bool, model: _Model, return_scores: bool, return_top: bool):
     """``_process`` for one numpy array per band, of any shape (used by xarray.apply_ufunc)."""
     arrays = numpy.broadcast_arrays(*arrays)
     if has_mask:
@@ -331,27 +357,35 @@ def _coi_kernel(*arrays, has_mask: bool, model: _Model, return_scores: bool):
 
     shape = bands[0].shape
     flat_bands = [band.reshape(-1) for band in bands]
-    wsum, coi, dominant, scores = _process(
+    pixels = _process(
         lambda block: numpy.stack([band[block] for band in flat_bands], axis=1),
-        flat_bands[0].size, flat_mask, model, return_scores)
+        flat_bands[0].size, flat_mask, model, return_scores, return_top)
 
-    outputs = (wsum.reshape(shape), coi.reshape(shape))
-    outputs += tuple(model.name_lookup[codes].reshape(shape) for codes in dominant.T)
+    # One contiguous array per output, which is much faster to write than a view
+    outputs = [pixels.wsum.reshape(shape), pixels.coi.reshape(shape)]
+    if return_top:
+        outputs += [model.name_lookup[columns].reshape(shape) for columns in pixels.top_columns]
+        outputs += [top_scores.reshape(shape) for top_scores in pixels.top_scores]
     if return_scores:
-        outputs += (scores.reshape((*shape, len(model.sowt_names))),)
-    return outputs
+        outputs.append(pixels.scores.reshape((*shape, len(model.sowt_names))))
+    return tuple(outputs)
 
 
-def _top_columns(scores: numpy.ndarray, n: int) -> numpy.ndarray:
-    """Columns of the ``n`` highest scores in each row, shape (n, rows); -1 for rows with NaN.
+def _top(scores: numpy.ndarray, n: int) -> tuple[numpy.ndarray, numpy.ndarray]:
+    """Columns and values of the ``n`` highest scores in each row, highest first.
 
-    Ties go to the first column, i.e. the order of the reference library.
+    Both have shape (n, rows). Rows with a NaN score get column -1 and value NaN. Ties go
+    to the first column, i.e. the order of the reference library.
     """
     remaining = scores.copy()
     rows = numpy.arange(len(scores))
-    top = numpy.empty((n, len(scores)), dtype=numpy.int16)
+    columns = numpy.empty((n, len(scores)), dtype=numpy.int16)
+    values = numpy.empty((n, len(scores)))
     for rank in range(n):
-        top[rank] = best = numpy.argmax(remaining, axis=1)
+        columns[rank] = best = numpy.argmax(remaining, axis=1)
+        values[rank] = remaining[rows, best]
         remaining[rows, best] = -numpy.inf
-    top[:, numpy.isnan(scores).any(axis=1)] = -1
-    return top
+    no_result = numpy.isnan(scores).any(axis=1)
+    columns[:, no_result] = -1
+    values[:, no_result] = numpy.nan
+    return columns, values
